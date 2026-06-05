@@ -1,0 +1,9 @@
+[package]
+name = "training"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[dependencies]
+burn = { version = "0.16", features = ["train", "vision"] }
+burn-mlx = "0.1"
