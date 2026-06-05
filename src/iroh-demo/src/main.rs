@@ -1,10 +1,12 @@
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use futures_util::StreamExt;
 use iroh::{
-    endpoint::Connection, protocol::Router, Endpoint, EndpointAddr, EndpointId, RelayMode,
-    RelayUrl, SecretKey, TransportAddr,
+    endpoint::{Connection, ConnectionType},
+    protocol::Router,
+    Endpoint, EndpointAddr, EndpointId, RelayMode, RelayUrl, SecretKey, TransportAddr, Watcher,
 };
 use iroh_gossip::{net::Gossip, proto::TopicId};
 use n0_error::{Result, StdResultExt};
@@ -36,11 +38,17 @@ enum Command {
     /// Start a listening endpoint (1-to-1 chat)
     Listen,
     /// Connect to a remote endpoint (1-to-1 chat)
+    ///
+    /// Only --endpoint-id is required: addresses and the relay are resolved
+    /// automatically via discovery. --addrs / --relay-url are optional hints
+    /// (useful on a LAN or with --mode disabled).
     Connect {
         #[arg(long)]
         endpoint_id: EndpointId,
+        /// Optional direct address hints (space-separated)
         #[arg(long, value_delimiter = ' ')]
         addrs: Vec<SocketAddr>,
+        /// Optional relay URL hint
         #[arg(long)]
         relay_url: Option<RelayUrl>,
     },
@@ -199,19 +207,15 @@ async fn listen(endpoint: Endpoint) -> Result<()> {
 
     println!("Endpoint ID: {me}");
     let local_addrs: Vec<_> = addr.ip_addrs().map(|a| a.to_string()).collect();
-    println!("Direct addrs: {}", local_addrs.join(" "));
 
+    // Discovery publishes this endpoint's addresses keyed by its EndpointId, so
+    // peers only need the ID to connect from anywhere.
+    println!("\nConnect from anywhere with:\n  cargo run -p iroh-demo -- connect --endpoint-id {me}");
+
+    // Informational only — not required to connect (LAN / --mode disabled fallback).
+    println!("\n(LAN/offline fallback) direct addrs: {}", local_addrs.join(" "));
     if let Some(relay) = addr.relay_urls().next() {
-        println!("Relay URL: {relay}");
-        println!(
-            "\nConnect with:\n  cargo run -p iroh-demo -- connect --endpoint-id {me} --addrs \"{}\" --relay-url {relay}",
-            local_addrs.join(" ")
-        );
-    } else {
-        println!(
-            "\nConnect with:\n  cargo run -p iroh-demo -- connect --endpoint-id {me} --addrs \"{}\"",
-            local_addrs.join(" ")
-        );
+        println!("(LAN/offline fallback) relay URL: {relay}");
     }
 
     println!("\nWaiting for connections...");
@@ -230,7 +234,9 @@ async fn listen(endpoint: Endpoint) -> Result<()> {
                 continue;
             }
         };
-        println!("Connected to: {}", conn.remote_id());
+        let remote = conn.remote_id();
+        println!("Connected to: {remote}");
+        spawn_conn_type_watcher(endpoint.clone(), remote);
         println!("Type messages and press Enter to send. Ctrl+C to quit.\n");
 
         if let Err(e) = run_chat_listener(conn).await {
@@ -249,20 +255,72 @@ async fn connect(
 ) -> Result<()> {
     endpoint.online().await;
 
-    let addrs = addrs
+    // With no hints, connect by EndpointId alone and let discovery resolve the
+    // peer's addresses + relay. Hints (if given) are added as extra dial targets.
+    let hints: Vec<TransportAddr> = addrs
         .into_iter()
         .map(TransportAddr::Ip)
-        .chain(relay_url.into_iter().map(TransportAddr::Relay));
-    let addr = EndpointAddr::from_parts(endpoint_id, addrs);
+        .chain(relay_url.into_iter().map(TransportAddr::Relay))
+        .collect();
+    let addr = EndpointAddr::from_parts(endpoint_id, hints);
 
     println!("Connecting to {endpoint_id}...");
-    let conn = endpoint.connect(addr, ALPN).await?;
+    let conn = match tokio::time::timeout(Duration::from_secs(30), endpoint.connect(addr, ALPN))
+        .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(e)) => {
+            eprintln!("Failed to connect: {e:#}");
+            eprintln!(
+                "Hint: make sure the peer is running `listen`. Re-run with \
+                 RUST_LOG=iroh=debug for path-level logs."
+            );
+            endpoint.close().await;
+            return Err(e.into());
+        }
+        Err(_) => {
+            eprintln!(
+                "Timed out after 30s connecting to {endpoint_id}.\n\
+                 The peer may be offline, or hasn't published to discovery yet \
+                 (give `listen` a few seconds after startup).\n\
+                 Re-run with RUST_LOG=iroh=debug for path-level logs."
+            );
+            endpoint.close().await;
+            return Err("connect timed out".into());
+        }
+    };
     println!("Connected!");
+    spawn_conn_type_watcher(endpoint.clone(), endpoint_id);
     println!("Type messages and press Enter to send. Ctrl+C to quit.\n");
 
     run_chat_connector(conn).await?;
     endpoint.close().await;
     Ok(())
+}
+
+/// Spawns a background task that logs the connection path to `remote` and reports
+/// when it upgrades from a relayed path to a direct (hole-punched) one.
+fn spawn_conn_type_watcher(endpoint: Endpoint, remote: EndpointId) {
+    let Some(watcher) = endpoint.conn_type(remote) else {
+        return;
+    };
+    tokio::spawn(async move {
+        let mut stream = watcher.stream();
+        while let Some(conn_type) = stream.next().await {
+            match conn_type {
+                ConnectionType::Direct(addr) => {
+                    println!("✅ direct path established (hole punched): {addr}");
+                }
+                ConnectionType::Mixed(addr, relay) => {
+                    println!("✅ direct path established (hole punched): {addr} (relay backup: {relay})");
+                }
+                ConnectionType::Relay(relay) => {
+                    println!("… path: relay({relay}) — trying to upgrade to direct");
+                }
+                ConnectionType::None => {}
+            }
+        }
+    });
 }
 
 async fn run_chat_connector(conn: Connection) -> Result<()> {

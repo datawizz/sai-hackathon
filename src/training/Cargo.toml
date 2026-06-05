@@ -7,3 +7,6 @@ rust-version = "1.85"
 [dependencies]
 burn = { version = "0.16", features = ["train", "vision"] }
 burn-mlx = "0.1"
+clap = { version = "4", features = ["derive"] }
+rand = "0.9"
+anyhow = "1"
